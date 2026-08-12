@@ -19,6 +19,14 @@ test("settlement uses deterministic profile locks and immutable result rows", ()
   assertContains(migration, /create table if not exists public\.match_results/);
   assertContains(migration, /primary key \(match_id, user_id\)/);
   assertContains(migration, /create or replace function public\.finalize_match/);
+  assertContains(migration, /settlement_key is null/);
+  assertContains(migration, /connection_generation bigint not null default 0/);
+  assertContains(migration, /mark_match_disconnected\(p_match_id uuid, p_connection_id text, p_connection_generation bigint\)/);
+  assertContains(migration, /last_heartbeat_at < v_now - interval '45 seconds'/);
+  assertContains(migration, /attempt_limit integer not null check \(attempt_limit in \(3,4\)\)/);
+  assertContains(migration, /max_attempts smallint not null default 7 check \(max_attempts = 7\)/);
+  assertContains(migration, /revoke select on public\.player_presence from anon, authenticated/);
+  assertContains(migration, /cron\.schedule\('loutris-expire-matches'/);
 });
 
 test("authoritative online RPCs are authenticated-only", () => {

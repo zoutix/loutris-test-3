@@ -153,12 +153,17 @@ as $$
 declare
   v_user uuid := auth.uid();
   v_challenge public.match_challenges;
+  v_recent integer;
 begin
   if v_user is null then return jsonb_build_object('ok', false, 'error', 'AUTH_REQUIRED'); end if;
   if p_to_id is null or p_to_id = v_user then return jsonb_build_object('ok', false, 'error', 'INVALID_RECIPIENT'); end if;
-  if p_mode not in ('ranked','casual') or p_length not between 4 and 6 then return jsonb_build_object('ok', false, 'error', 'INVALID_CHALLENGE'); end if;
+  if p_mode not in ('ranked','casual') or p_length not between 4 and 6 or p_request_id is null then return jsonb_build_object('ok', false, 'error', 'INVALID_CHALLENGE'); end if;
   if not exists (select 1 from public.friends where user_id = v_user and friend_id = p_to_id) then return jsonb_build_object('ok', false, 'error', 'FRIENDS_ONLY'); end if;
+  perform pg_advisory_xact_lock(hashtextextended(least(v_user, p_to_id)::text || greatest(v_user, p_to_id)::text, 4));
   if exists (select 1 from public.match_players mp join public.matches m on m.id = mp.match_id where mp.user_id in (v_user, p_to_id) and mp.active and m.status in ('waiting','starting','active')) then return jsonb_build_object('ok', false, 'error', 'PLAYER_BUSY'); end if;
+  select count(*) into v_recent from public.match_challenges where from_id = v_user and created_at > now() - interval '1 minute';
+  if v_recent >= 5 then return jsonb_build_object('ok', false, 'error', 'RATE_LIMITED'); end if;
+  if exists (select 1 from public.match_challenges where from_id = v_user and to_id = p_to_id and mode = p_mode and status = 'pending' and expires_at > now()) then return jsonb_build_object('ok', false, 'error', 'CHALLENGE_EXISTS'); end if;
   insert into public.match_challenges(from_id, to_id, mode, length, request_id)
   values (v_user, p_to_id, p_mode, p_length, p_request_id)
   returning * into v_challenge;
@@ -196,9 +201,9 @@ begin
   v_starter := case when random() < 0.5 then v_challenge.from_id else v_challenge.to_id end;
   insert into public.matches(mode, ranked, status, length, max_attempts, answer, starter_id, current_player_id, turn_started_at, turn_deadline, started_at)
   values (v_challenge.mode, v_challenge.mode = 'ranked', 'active', v_challenge.length, 7, v_answer, v_starter, v_starter, now(), now() + interval '90 seconds', now()) returning * into v_match;
-  insert into public.match_players(match_id, user_id, player_no, elo_before, attempt_limit) values
-    (v_match.id, v_challenge.from_id, 1, v_from_profile.elo, case when v_starter = v_challenge.from_id then 4 else 3 end),
-    (v_match.id, v_challenge.to_id, 2, v_to_profile.elo, case when v_starter = v_challenge.to_id then 4 else 3 end);
+  insert into public.match_players(match_id, user_id, player_no, elo_before, attempt_limit, remaining_clock) values
+    (v_match.id, v_challenge.from_id, 1, v_from_profile.elo, public.duel_attempt_limit(v_starter = v_challenge.from_id), 90),
+    (v_match.id, v_challenge.to_id, 2, v_to_profile.elo, public.duel_attempt_limit(v_starter = v_challenge.to_id), 90);
   update public.match_challenges set status = 'matched', match_id = v_match.id, updated_at = now() where id = p_challenge_id;
   perform public.emit_match_event(v_match.id, 'match_found', null, jsonb_build_object('match_id', v_match.id, 'mode', v_challenge.mode, 'length', v_challenge.length));
   perform public.emit_match_event(v_match.id, 'match_ready', null, jsonb_build_object('match_id', v_match.id, 'starter_id', v_starter));
@@ -257,6 +262,9 @@ begin
   select * into v_match from public.matches where id = p_match_id and status in ('completed','abandoned') and exists (select 1 from public.match_players where match_id = public.matches.id and user_id = v_user) for share;
   if not found then return jsonb_build_object('ok', false, 'error', 'MATCH_NOT_FOUND'); end if;
   select user_id into v_opponent from public.match_players where match_id = p_match_id and user_id <> v_user limit 1;
+  if v_opponent is null then return jsonb_build_object('ok', false, 'error', 'MATCH_NOT_FOUND'); end if;
+  perform pg_advisory_xact_lock(hashtextextended(least(v_user, v_opponent)::text || greatest(v_user, v_opponent)::text, 4));
+  if exists (select 1 from public.match_challenges where from_id = v_user and to_id = v_opponent and mode = v_match.mode and status = 'pending' and expires_at > now()) then return jsonb_build_object('ok', false, 'error', 'CHALLENGE_EXISTS'); end if;
   insert into public.match_challenges(from_id, to_id, mode, length, request_id)
   values (v_user, v_opponent, v_match.mode, v_match.length, p_request_id);
   return jsonb_build_object('ok', true, 'status', 'pending');

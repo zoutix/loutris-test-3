@@ -47,11 +47,12 @@ If the CLI or project is unavailable, report those database/device checks as unr
 
 ## Supabase deployment
 
-1. Apply the ordered files in `supabase/migrations/` or the generated `supabase/schema.sql` to a clean project.
+1. Apply only `supabase/migrations/0001_core_profiles_words.sql` through `0006_social_history_cleanup.sql`, in order, or apply the generated `supabase/schema.sql` to a clean project. Do not apply anything under `supabase/legacy/`.
 2. Generate and apply `supabase/seed.sql` with `npm run generate:word-seed`; it includes the complete legal guess pool and answer flags.
 3. Configure Email Auth, production/local redirect URLs, and Realtime publication for match events, presence, and challenges.
-4. Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` in the static host environment. Never set a service-role key.
-5. Test two different authenticated browsers/devices: Ranked/Casual queueing, synchronized moves, server timers, disconnect grace/reconnect, finalization, Elo/history idempotency, and friend challenges.
-6. Deploy the static frontend to Cloudflare Pages, Netlify, Vercel, or another HTTPS static host.
+4. Enable `pg_cron` and verify the idempotent `loutris-expire-matches` job runs `select public.expire_due_matches()` every minute. If migration-time creation was denied, create it once in SQL Editor with `select cron.schedule('loutris-expire-matches', '* * * * *', 'select public.expire_due_matches()');`.
+5. Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` in the static host environment. Never set a service-role key.
+6. Test two different authenticated browsers/devices: Ranked/Casual queueing, the server-derived 4-attempt starter/3-attempt other rule, synchronized moves, server timers, stale-connection rejection, disconnect grace/reconnect, finalization, Elo/history idempotency, and friend challenges.
+7. Deploy the static frontend to Cloudflare Pages, Netlify, Vercel, or another HTTPS static host.
 
 See [MULTIPLAYER_SETUP.md](MULTIPLAYER_SETUP.md) and [MULTIPLAYER_ARCHITECTURE.md](MULTIPLAYER_ARCHITECTURE.md) for the complete setup, security model, deployment steps, and remaining manual verification gates.

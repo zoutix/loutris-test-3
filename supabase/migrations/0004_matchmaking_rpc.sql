@@ -1,6 +1,22 @@
 begin;
 
-create or replace function public.set_presence(p_state text, p_match_id uuid default null, p_connection_id text default null)
+drop function if exists public.set_presence(text,uuid,text);
+drop function if exists public.get_queue_status();
+
+create or replace function public.duel_attempt_limit(p_is_starter boolean)
+returns smallint
+language sql
+immutable
+as $$
+  select case when p_is_starter then 4 else 3 end::smallint;
+$$;
+
+create or replace function public.set_presence(
+  p_state text,
+  p_match_id uuid default null,
+  p_connection_id text default null,
+  p_connection_generation bigint default null
+)
 returns jsonb
 language plpgsql
 security definer
@@ -8,21 +24,89 @@ set search_path = public
 as $$
 declare
   v_user uuid := auth.uid();
-  v_state text := p_state;
+  v_presence public.player_presence;
+  v_player public.match_players;
+  v_generation bigint;
+  v_reconnected boolean := false;
+  v_has_presence boolean := false;
 begin
   if v_user is null then return jsonb_build_object('ok', false, 'error', 'AUTH_REQUIRED'); end if;
-  if v_state not in ('online','offline','searching','in_match') then return jsonb_build_object('ok', false, 'error', 'INVALID_PRESENCE'); end if;
-  if v_state = 'in_match' and p_match_id is null then return jsonb_build_object('ok', false, 'error', 'MATCH_REQUIRED'); end if;
-  if p_match_id is not null and not exists (select 1 from public.match_players where match_id = p_match_id and user_id = v_user and active) then
-    return jsonb_build_object('ok', false, 'error', 'MATCH_NOT_FOUND');
+  if p_state not in ('online','offline','searching','in_match') then return jsonb_build_object('ok', false, 'error', 'INVALID_PRESENCE'); end if;
+  if p_state = 'in_match' and p_match_id is null then return jsonb_build_object('ok', false, 'error', 'MATCH_REQUIRED'); end if;
+  if p_match_id is null and p_state <> 'in_match' and exists (
+    select 1
+      from public.match_players mp
+      join public.matches m on m.id = mp.match_id
+     where mp.user_id = v_user and mp.active and m.status = 'active'
+  ) then
+    return jsonb_build_object('ok', false, 'error', 'PLAYER_BUSY');
   end if;
-  insert into public.player_presence(user_id, state, match_id, connection_id, last_heartbeat_at, disconnected_at, updated_at)
-  values (v_user, v_state, p_match_id, p_connection_id, now(), case when v_state = 'offline' then now() else null end, now())
-  on conflict (user_id) do update set state = excluded.state, match_id = excluded.match_id, connection_id = excluded.connection_id, last_heartbeat_at = excluded.last_heartbeat_at, disconnected_at = excluded.disconnected_at, updated_at = now();
+
   if p_match_id is not null then
-    update public.match_players set connection_id = p_connection_id, connection_state = case when v_state = 'offline' then 'offline' else 'connected' end, last_heartbeat_at = now(), reconnected_at = case when v_state <> 'offline' then now() else reconnected_at end where match_id = p_match_id and user_id = v_user;
+    select * into v_player
+      from public.match_players
+     where match_id = p_match_id and user_id = v_user and active
+     for update;
+    if not found then return jsonb_build_object('ok', false, 'error', 'MATCH_NOT_FOUND'); end if;
   end if;
-  return jsonb_build_object('ok', true, 'state', v_state);
+
+  select * into v_presence from public.player_presence where user_id = v_user for update;
+  v_has_presence := found;
+
+  if p_connection_id is not null then
+    if p_match_id is not null then
+      if p_connection_generation is null then
+        update public.match_players
+           set connection_id = p_connection_id,
+               connection_generation = case when p_connection_id is not distinct from connection_id then connection_generation else connection_generation + 1 end,
+               connection_state = case when p_state = 'offline' then 'offline' else 'connected' end,
+               last_heartbeat_at = now(),
+               reconnected_at = case when connection_state <> 'connected' then now() else reconnected_at end
+         where match_id = p_match_id and user_id = v_user
+         returning connection_generation into v_generation;
+        v_reconnected := v_player.connection_state <> 'connected';
+      elsif p_connection_generation <> v_player.connection_generation or p_connection_id is distinct from v_player.connection_id then
+        return jsonb_build_object('ok', false, 'error', 'STALE_CONNECTION', 'connection_generation', v_player.connection_generation);
+      else
+        v_generation := v_player.connection_generation;
+        update public.match_players
+           set connection_state = case when p_state = 'offline' then 'offline' else 'connected' end,
+               last_heartbeat_at = now(),
+               reconnected_at = case when connection_state <> 'connected' then now() else reconnected_at end
+         where match_id = p_match_id and user_id = v_user;
+      end if;
+    elsif not v_has_presence then
+      v_generation := 1;
+    elsif p_connection_generation is null then
+      v_generation := case when p_connection_id is not distinct from v_presence.connection_id then v_presence.connection_generation else v_presence.connection_generation + 1 end;
+      v_reconnected := v_presence.state = 'offline';
+    elsif p_connection_generation <> v_presence.connection_generation or p_connection_id is distinct from v_presence.connection_id then
+      return jsonb_build_object('ok', false, 'error', 'STALE_CONNECTION', 'connection_generation', v_presence.connection_generation);
+    else
+      v_generation := v_presence.connection_generation;
+    end if;
+  elsif v_has_presence then
+    v_generation := v_presence.connection_generation;
+  else
+    v_generation := 1;
+  end if;
+
+  if not v_has_presence then
+    insert into public.player_presence(user_id, state, match_id, connection_id, connection_generation, last_heartbeat_at, disconnected_at, updated_at)
+    values (v_user, p_state, p_match_id, p_connection_id, v_generation, now(), case when p_state = 'offline' then now() else null end, now());
+  else
+    update public.player_presence
+       set state = p_state,
+           match_id = p_match_id,
+           connection_id = coalesce(p_connection_id, connection_id),
+           connection_generation = v_generation,
+           last_heartbeat_at = now(),
+           disconnected_at = case when p_state = 'offline' then now() else null end,
+           updated_at = now()
+     where user_id = v_user;
+  end if;
+
+  return jsonb_build_object('ok', true, 'state', p_state, 'connection_generation', coalesce(v_generation, 0), 'reconnected', v_reconnected);
 end;
 $$;
 
@@ -63,6 +147,7 @@ declare
   v_moves jsonb;
   v_results jsonb;
 begin
+  if p_user_id is null then return jsonb_build_object('ok', false, 'error', 'AUTH_REQUIRED'); end if;
   select * into v_match from public.matches where id = p_match_id;
   if not found or not exists (select 1 from public.match_players where match_id = p_match_id and user_id = p_user_id) then
     return jsonb_build_object('ok', false, 'error', 'MATCH_NOT_FOUND');
@@ -159,13 +244,15 @@ declare
   v_starter uuid;
   v_range integer;
   v_elapsed integer;
-  v_match_id uuid;
+  v_candidate_count integer;
+  v_queue_count integer;
 begin
   if v_user is null then return jsonb_build_object('ok', false, 'error', 'AUTH_REQUIRED'); end if;
   if p_mode not in ('ranked','casual') then return jsonb_build_object('ok', false, 'error', 'INVALID_MODE'); end if;
   if p_length not between 4 and 6 then return jsonb_build_object('ok', false, 'error', 'INVALID_LENGTH'); end if;
   if p_request_id is null then return jsonb_build_object('ok', false, 'error', 'INVALID_REQUEST'); end if;
 
+  perform pg_advisory_xact_lock(hashtextextended(p_mode || ':' || p_length::text, 3));
   perform pg_advisory_xact_lock(hashtextextended(v_user::text, 0));
   select * into v_profile from public.profiles where id = v_user for update;
   if not found then return jsonb_build_object('ok', false, 'error', 'PROFILE_NOT_FOUND'); end if;
@@ -182,8 +269,8 @@ begin
     end if;
     v_elapsed := greatest(0, floor(extract(epoch from (now() - v_existing.enqueued_at)))::integer);
     v_range := case when v_elapsed >= 90 then 600 when v_elapsed >= 45 then 400 when v_elapsed >= 20 then 300 else 200 end;
-    update public.matchmaking_queue set search_range = v_range where id = v_existing.id;
-    return jsonb_build_object('ok', true, 'queued', true, 'queue_id', v_existing.id, 'mode', v_existing.mode, 'length', v_existing.length, 'search_range', v_range, 'enqueued_at', v_existing.enqueued_at);
+    update public.matchmaking_queue set search_range = v_range where id = v_existing.id and status = 'searching';
+    return jsonb_build_object('ok', true, 'queued', true, 'queue_id', v_existing.id, 'mode', v_existing.mode, 'length', v_existing.length, 'search_range', v_range, 'enqueued_at', v_existing.enqueued_at, 'request_id', v_existing.request_id);
   end if;
 
   if exists (select 1 from public.match_players mp join public.matches m on m.id = mp.match_id where mp.user_id = v_user and mp.active and m.status in ('waiting','starting','active')) then
@@ -205,13 +292,20 @@ begin
      and q.elo_snapshot between v_profile.elo - greatest(v_range, case when extract(epoch from (now() - q.enqueued_at)) >= 90 then 600 when extract(epoch from (now() - q.enqueued_at)) >= 45 then 400 when extract(epoch from (now() - q.enqueued_at)) >= 20 then 300 else 200 end)
                          and v_profile.elo + greatest(v_range, case when extract(epoch from (now() - q.enqueued_at)) >= 90 then 600 when extract(epoch from (now() - q.enqueued_at)) >= 45 then 400 when extract(epoch from (now() - q.enqueued_at)) >= 20 then 300 else 200 end)
      and not exists (select 1 from public.match_players mp where mp.user_id = q.user_id and mp.active)
-   order by q.enqueued_at
+   order by q.enqueued_at, q.id
    limit 1
    for update skip locked;
 
   if not found then
-    perform public.set_presence('searching', null, null);
-    return jsonb_build_object('ok', true, 'queued', true, 'queue_id', v_existing.id, 'mode', p_mode, 'length', p_length, 'search_range', v_range, 'enqueued_at', v_existing.enqueued_at);
+    perform public.set_presence('searching', null, null, null);
+    return jsonb_build_object('ok', true, 'queued', true, 'queue_id', v_existing.id, 'mode', p_mode, 'length', p_length, 'search_range', v_range, 'enqueued_at', v_existing.enqueued_at, 'request_id', v_existing.request_id);
+  end if;
+
+  select count(*) into v_candidate_count
+    from public.matchmaking_queue
+   where id = v_candidate.id and status = 'searching';
+  if v_candidate_count <> 1 then
+    return jsonb_build_object('ok', true, 'queued', true, 'queue_id', v_existing.id, 'mode', p_mode, 'length', p_length, 'search_range', v_range, 'enqueued_at', v_existing.enqueued_at, 'request_id', v_existing.request_id);
   end if;
 
   select word into v_answer
@@ -228,13 +322,19 @@ begin
 
   insert into public.match_players(match_id, user_id, player_no, elo_before, attempt_limit, remaining_clock)
   values
-    (v_match.id, v_user, 1, v_profile.elo, case when v_starter = v_user then 4 else 3 end, 90),
-    (v_match.id, v_candidate.user_id, 2, v_candidate.elo_snapshot, case when v_starter = v_candidate.user_id then 4 else 3 end, 90);
+    (v_match.id, v_user, 1, v_profile.elo, public.duel_attempt_limit(v_starter = v_user), 90),
+    (v_match.id, v_candidate.user_id, 2, v_candidate.elo_snapshot, public.duel_attempt_limit(v_starter = v_candidate.user_id), 90);
 
-  update public.matchmaking_queue set status = 'matched', match_id = v_match.id, matched_at = now(), search_range = v_range where id in (v_existing.id, v_candidate.id);
-  perform public.set_presence('in_match', v_match.id, null);
-  insert into public.player_presence(user_id, state, match_id, last_heartbeat_at) values (v_candidate.user_id, 'in_match', v_match.id, now())
-    on conflict (user_id) do update set state = excluded.state, match_id = excluded.match_id, last_heartbeat_at = excluded.last_heartbeat_at, updated_at = now();
+  update public.matchmaking_queue
+     set status = 'matched', match_id = v_match.id, matched_at = now(), search_range = v_range
+   where id in (v_existing.id, v_candidate.id) and status = 'searching';
+  get diagnostics v_queue_count = row_count;
+  if v_queue_count <> 2 then raise exception using errcode = '40001', message = 'MATCHMAKING_CONFLICT'; end if;
+
+  insert into public.player_presence(user_id, state, match_id, last_heartbeat_at)
+  values (v_user, 'in_match', v_match.id, now()), (v_candidate.user_id, 'in_match', v_match.id, now())
+  on conflict (user_id) do update
+    set state = 'in_match', match_id = excluded.match_id, last_heartbeat_at = excluded.last_heartbeat_at, disconnected_at = null, updated_at = now();
 
   perform public.emit_match_event(v_match.id, 'match_found', null, jsonb_build_object('match_id', v_match.id, 'mode', p_mode, 'length', p_length));
   perform public.emit_match_event(v_match.id, 'match_ready', null, jsonb_build_object('match_id', v_match.id, 'starter_id', v_starter));
@@ -242,8 +342,9 @@ begin
   return public.match_summary(v_match.id, v_user);
 exception
   when unique_violation then
-    select * into v_existing from public.matchmaking_queue where user_id = v_user and status = 'searching' order by created_at desc limit 1;
-    if found then return jsonb_build_object('ok', true, 'queued', true, 'queue_id', v_existing.id, 'mode', v_existing.mode, 'length', v_existing.length, 'search_range', v_existing.search_range, 'enqueued_at', v_existing.enqueued_at); end if;
+    select * into v_existing from public.matchmaking_queue where user_id = v_user and status in ('searching','matched') order by created_at desc limit 1;
+    if found and v_existing.status = 'matched' and v_existing.match_id is not null then return public.match_summary(v_existing.match_id, v_user); end if;
+    if found then return jsonb_build_object('ok', true, 'queued', true, 'queue_id', v_existing.id, 'mode', v_existing.mode, 'length', v_existing.length, 'search_range', v_existing.search_range, 'enqueued_at', v_existing.enqueued_at, 'request_id', v_existing.request_id); end if;
     return jsonb_build_object('ok', false, 'error', 'MATCHMAKING_CONFLICT');
 end;
 $$;
@@ -259,16 +360,17 @@ declare
   v_count integer;
 begin
   if v_user is null then return jsonb_build_object('ok', false, 'error', 'AUTH_REQUIRED'); end if;
+  perform pg_advisory_xact_lock(hashtextextended(v_user::text, 0));
   update public.matchmaking_queue
      set status = 'cancelled', cancelled_at = now()
    where user_id = v_user and status = 'searching' and (p_request_id is null or request_id = p_request_id);
   get diagnostics v_count = row_count;
-  perform public.set_presence('online', null, null);
+  perform public.set_presence('online', null, null, null);
   return jsonb_build_object('ok', true, 'cancelled', v_count > 0);
 end;
 $$;
 
-create or replace function public.get_queue_status()
+create or replace function public.get_queue_status(p_request_id uuid default null)
 returns jsonb
 language plpgsql
 security definer
@@ -281,25 +383,30 @@ declare
   v_range integer;
 begin
   if v_user is null then return jsonb_build_object('ok', false, 'error', 'AUTH_REQUIRED'); end if;
-  select * into v_queue from public.matchmaking_queue where user_id = v_user and status in ('searching','matched') order by created_at desc limit 1;
+  select * into v_queue
+    from public.matchmaking_queue
+   where user_id = v_user and status in ('searching','matched') and (p_request_id is null or request_id = p_request_id)
+   order by created_at desc
+   limit 1;
   if not found then return jsonb_build_object('ok', true, 'queued', false); end if;
   if v_queue.status = 'matched' and v_queue.match_id is not null then return public.match_summary(v_queue.match_id, v_user); end if;
   v_elapsed := greatest(0, floor(extract(epoch from (now() - v_queue.enqueued_at)))::integer);
   v_range := case when v_elapsed >= 90 then 600 when v_elapsed >= 45 then 400 when v_elapsed >= 20 then 300 else 200 end;
-  update public.matchmaking_queue set search_range = v_range where id = v_queue.id;
-  return jsonb_build_object('ok', true, 'queued', true, 'queue_id', v_queue.id, 'mode', v_queue.mode, 'length', v_queue.length, 'search_range', v_range, 'enqueued_at', v_queue.enqueued_at);
+  update public.matchmaking_queue set search_range = v_range where id = v_queue.id and status = 'searching';
+  return jsonb_build_object('ok', true, 'queued', true, 'queue_id', v_queue.id, 'mode', v_queue.mode, 'length', v_queue.length, 'search_range', v_range, 'enqueued_at', v_queue.enqueued_at, 'request_id', v_queue.request_id);
 end;
 $$;
 
-revoke all on function public.set_presence(text,uuid,text) from public, anon, authenticated;
+revoke all on function public.duel_attempt_limit(boolean) from public, anon, authenticated;
+revoke all on function public.set_presence(text,uuid,text,bigint) from public, anon, authenticated;
 revoke all on function public.emit_match_event(uuid,text,uuid,jsonb) from public, anon, authenticated;
 revoke all on function public.match_summary(uuid,uuid) from public, anon, authenticated;
 revoke all on function public.join_matchmaking(text,smallint,uuid) from public, anon, authenticated;
 revoke all on function public.cancel_matchmaking(uuid) from public, anon, authenticated;
-revoke all on function public.get_queue_status() from public, anon, authenticated;
-grant execute on function public.set_presence(text,uuid,text) to authenticated;
+revoke all on function public.get_queue_status(uuid) from public, anon, authenticated;
+grant execute on function public.set_presence(text,uuid,text,bigint) to authenticated;
 grant execute on function public.join_matchmaking(text,smallint,uuid) to authenticated;
 grant execute on function public.cancel_matchmaking(uuid) to authenticated;
-grant execute on function public.get_queue_status() to authenticated;
+grant execute on function public.get_queue_status(uuid) to authenticated;
 
 commit;

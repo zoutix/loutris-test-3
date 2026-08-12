@@ -37,7 +37,7 @@ Ranked and Casual never use BroadcastChannel, local peer discovery, generated pl
 - `game_words` stores normalized legal guesses and server-selected answers. The active answer is hidden from browser-readable state.
 - `matchmaking_queue` stores one authenticated search row per player. It records mode, word length, Elo snapshot, enqueue time, widening search range, and idempotency request id.
 - `matches` stores the authoritative lifecycle and game cursor: mode, status, answer, starter, current player, current round/row/move, server turn timestamps/deadline, winner/result, disconnect grace, and settlement metadata.
-- `match_players` stores each side's player number, Elo at match start, attempt budget, remaining server clock, heartbeat/connection state, and active marker.
+- `match_players` stores each side's player number, Elo at match start, the server-derived 4/3 attempt budget (starter/other), remaining server clock, heartbeat/connection state, connection id plus generation ownership, and active marker.
 - `match_moves` stores one committed move per action id and move number, including the server evaluation. Unique constraints prevent replay and duplicate words.
 - `match_events` stores small ordered notifications. Each match has a monotonic sequence allocated under an advisory transaction lock.
 - `match_results` is immutable per-player history with opponent, mode, result, reason, duration, attempts, Elo before/after/delta, and abandonment.
@@ -81,7 +81,7 @@ PostgreSQL:
 3. Runs due-match expiry.
 4. Verifies the caller is an active participant and it is their turn.
 5. Verifies the expected round/row cursor and server deadline.
-6. Validates format, length, legal word list, attempt budget, unique action id, and unique word.
+6. Validates format, length, legal word list, the server-derived 4/3 starter/other budget, unique action id, and unique word.
 7. Evaluates the word against the hidden answer.
 8. Inserts the move and increments the authenticated player's attempt count.
 9. Derives a win, draw, or the next player/row/turn deadline from committed state.
@@ -93,22 +93,22 @@ The request cannot provide `winner_id`, `result`, `current_player_id`, Elo, answ
 
 The server stores `turn_started_at` and `turn_deadline`. The browser calculates a display countdown only; it cannot extend or complete a turn.
 
-A heartbeat updates `match_players` and `player_presence`. When the browser loses visibility or unloads, it calls `mark_match_disconnected()` as a best-effort signal. The server marks the player `grace` and emits `opponent_disconnected`. Reconnection calls `heartbeat_match()` and refreshes `get_match_state()`.
+A heartbeat updates `match_players` and `player_presence` only when the supplied connection id and server-issued generation own the row. A stale tab's disconnect is a no-op. When the browser loses visibility or unloads, it calls `mark_match_disconnected()` as a best-effort signal. The server marks the owned connection `grace` and emits `opponent_disconnected`. Reconnection claims/restores the current connection, calls `heartbeat_match()`, fetches `get_match_state()`, and resubscribes to Realtime.
 
-`expire_due_matches()` is invoked by normal gameplay RPCs and can be scheduled with `pg_cron`. It completes overdue turns server-side. It finalizes a disconnect only after `disconnect_grace_seconds` has elapsed; reconnecting before that window restores normal play.
+`expire_due_matches()` is invoked by normal gameplay RPCs and must be scheduled with `pg_cron` every minute. It converts heartbeat silence to grace, completes overdue turns server-side, and finalizes a disconnect only after `disconnect_grace_seconds` has elapsed; reconnecting before that window restores normal play. Its row locks and settlement marker make concurrent cron/browser expiry idempotent.
 
 ## Realtime flow
 
 - Lobby presence uses the Supabase client and server-backed heartbeat state.
-- Each active match subscribes to `match_events` and safe `player_presence` updates on a match-specific channel.
-- Challenges subscribe to recipient/sender rows with RLS filters.
+- Each active match subscribes only to safe `match_events` on a match-specific channel; connection ids, generations, and raw presence rows are never published to the browser.
+- Challenges subscribe only to recipient rows with RLS filters; outgoing status changes are not treated as incoming invites.
 - Events are intentionally small: match found/ready/started, turn changed, guess submitted/result, disconnect/reconnect, round completion, and match completion/abandonment.
 - The client tracks the last match event sequence and drops duplicates/out-of-order events.
 - Realtime disconnect is not treated as a game result. The client resubscribes and fetches the authoritative match snapshot after recovery.
 
 ## Results and Elo
 
-`finalize_match()` is reachable only through server-side lifecycle functions. It locks both profile rows in deterministic UUID order, rechecks whether results already exist, derives the winner/result from committed match state, and writes exactly one result row per player.
+`finalize_match()` is reachable only through server-side lifecycle functions. It locks the terminal match, claims its settlement marker before profile mutation, locks both profile rows in deterministic UUID order, derives the winner/result from committed match state, and writes exactly one result row per player.
 
 For Ranked wins, Elo is calculated from the Elo values captured in `match_players.elo_before`, then both profiles are updated atomically. Wins, losses, draws, streaks, games played, XP, and level progression are server-updated. The unique `(match_id, user_id)` result key and locked settlement path prevent duplicate awards.
 
@@ -142,6 +142,6 @@ Security-definer functions set an explicit `search_path`, validate `auth.uid()`,
 
 ## Deployment trust model
 
-The only dashboard-only actions are creating/selecting the Supabase project, configuring Auth provider/redirects, setting safe URL/publishable key values, applying migrations/seed if not automated, verifying Realtime publication, optionally enabling cleanup scheduling, and deploying the static frontend. A traditional dedicated game server is not required for this turn-based protocol.
+The only dashboard-only actions are creating/selecting the Supabase project, configuring Auth provider/redirects, setting safe URL/publishable key values, applying migrations/seed if not automated, verifying Realtime publication, enabling `pg_cron` and the idempotent `loutris-expire-matches` one-minute job, and deploying the static frontend. If the migration cannot create the job, enable the extension under **Database → Extensions** and run `select cron.schedule('loutris-expire-matches', '* * * * *', 'select public.expire_due_matches()');` once in SQL Editor. A traditional dedicated game server is not required for this turn-based protocol.
 
 Before public Ranked launch, run the SQL concurrency/RLS checks and a two-account, two-device smoke test against a disposable project. Node tests prove client contracts and local logic; they do not prove deployed PostgreSQL locking, RLS, Realtime, or cross-device behavior.

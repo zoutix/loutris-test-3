@@ -31,16 +31,25 @@
     // refresh only the nav badges when state changes (lightweight, no DOM rebuild)
     Store.subscribe(function () { refreshBadges(); });
 
-    syncCloud();
-    if (!s.authed) { AuthScreen.show(); wireHomeOnce(); }
-    else { onAuthed(); }
+    if (global.Supabase && Supabase.configured) {
+      wireHomeOnce();
+      syncCloud();
+    } else if (!s.authed) {
+      AuthScreen.show(); wireHomeOnce();
+    } else {
+      onAuthed();
+    }
   }
 
   // ---- cloud sync (Supabase): pull once, adopt if newer, else push ----
   function syncCloud() {
     if (!global.Supabase || !Supabase.configured) return;
     Supabase.init(function (uid) {
-      if (!uid) return;
+      if (!uid) {
+        Store.patch(function (s) { s.authed = false; s.authMethod = null; });
+        AuthScreen.show();
+        return;
+      }
       Supabase.pull(function (db) {
         if (!db) { refreshHomeIfAuthed(); return; }
         if (Store.applyCloudSnapshot) Store.applyCloudSnapshot(db);

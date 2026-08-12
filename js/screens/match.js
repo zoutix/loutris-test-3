@@ -45,15 +45,15 @@
     return {
       kind: "duel",
       length: summary.length,
-      maxRows: summary.max_attempts || 7,
+      maxRows: summary.max_attempts,
       answer: summary.answer || "",
-      attemptLimits: { p1: p1.attempt_limit || 3, p2: p2.attempt_limit || 3 },
+      attemptLimits: { p1: p1.attempt_limit, p2: p2.attempt_limit },
       attempts: { p1: p1.attempts || 0, p2: p2.attempts || 0 },
       counts: { p1: p1.attempts || 0, p2: p2.attempts || 0 },
       guesses: guesses,
       keyStates: keyStates,
-      starter: byUser[summary.starter_id] || Game.P1,
-      currentTurn: byUser[summary.current_player_id] || Game.P1,
+      starter: byUser[summary.starter_id],
+      currentTurn: byUser[summary.current_player_id],
       winner: summary.winner_id ? (byUser[summary.winner_id] || null) : (summary.result === "draw" ? "draw" : null),
       status: status,
       clocks: { p1: p1.remaining_clock || 0, p2: p2.remaining_clock || 0 },
@@ -67,10 +67,15 @@
       NOT_YOUR_TURN: "It is not your turn.",
       WORD_NOT_ALLOWED: "That word is not in the word list.",
       ALREADY_GUESSED: "Already guessed.",
+      DUPLICATE_ACTION: "That move was already received. Syncing.",
       STALE_STATE: "The match changed. Syncing the latest turn.",
       TURN_EXPIRED: "The turn expired. Syncing the result.",
       MATCH_ENDED: "This match has ended.",
-      NETWORK_ERROR: "Connection lost. Reconnecting…"
+      MATCH_NOT_FOUND: "This match is no longer available.",
+      MATCHMAKING_CONFLICT: "Matchmaking changed. Please try again.",
+      PLAYER_BUSY: "A player is already in another match.",
+      NETWORK_ERROR: "Connection lost. Reconnecting…",
+      STALE_CONNECTION: "This tab is stale. Reconnecting this session."
     };
     return messages[code] || "The server rejected that move.";
   }
@@ -92,6 +97,12 @@
   }
 
   function updateRemoteState(state, summary) {
+    var moveNumber = Number(summary.move_number || 0);
+    var terminal = summary.status === "completed" || summary.status === "abandoned";
+    if (state.lastServerMove != null && moveNumber < state.lastServerMove) return;
+    if (state.lastServerMove === moveNumber && state.serverTerminal && !terminal) return;
+    state.lastServerMove = moveNumber;
+    state.serverTerminal = terminal;
     var sides = remoteSide(summary);
     if (sides.opponent) {
       state.opp = { name: sides.opponent.name || "PLAYER", avatar: sides.opponent.avatar || "LX", elo: sides.opponent.elo || 0 };
@@ -112,24 +123,37 @@
   }
 
   function refreshRemoteState(state) {
+    if (!state || state.disposed) return;
+    state.refreshQueued = true;
+    if (state.refreshInFlight) return;
+    state.refreshInFlight = true;
+    state.refreshQueued = false;
+    var requestNo = ++state.refreshRequestNo;
     Net.getMatchState(state.matchId, function (data, error) {
+      state.refreshInFlight = false;
+      if (state.disposed || requestNo !== state.refreshRequestNo) return;
       if (error || !data) {
         if (state.connectionEl) state.connectionEl.textContent = "RECONNECTING…";
-        return;
+      } else {
+        var summary = remoteSummary(data);
+        if (summary) updateRemoteState(state, summary);
       }
-      var summary = remoteSummary(data);
-      if (summary) updateRemoteState(state, summary);
+      if (state.refreshQueued && !state.disposed) refreshRemoteState(state);
     });
   }
 
   function startRemoteClock(state) {
     function tick() {
-      if (state.ended || !state.server) return;
+      if (state.disposed || state.ended || !state.server) return;
       var deadline = Date.parse(state.server.turn_deadline || "") || 0;
       var left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
       state.match.clocks[state.match.currentTurn] = left;
       updateDuelClocks(state);
-      if (left <= 0) refreshRemoteState(state);
+      if (left <= 0 && !state.timeoutRefreshPending) {
+        state.timeoutRefreshPending = true;
+        refreshRemoteState(state);
+        setTimeout(function () { state.timeoutRefreshPending = false; }, 1200);
+      }
     }
     tick();
     state.clockInt = setInterval(tick, 1000);
@@ -156,7 +180,12 @@
       ]),
       mine.elo_delta ? UI.el("div", { class: "elo-delta " + (mine.elo_delta >= 0 ? "up" : "down"), text: (mine.elo_delta >= 0 ? "▲ +" : "▼ ") + Math.abs(mine.elo_delta) + " ELO" }) : null,
       UI.el("div", { class: "result-actions" }, [
-        UI.button("REMATCH", { primary: true, onclick: function () { veil.remove(); exitMatch(state); PlayScreen.showMatchmaking(state.cfg); } }),
+        UI.button("REMATCH", { primary: true, onclick: function () {
+          Net.rematch(state.matchId, function (data, error) {
+            if (error || !data || data.ok === false) { UI.toast("Could not send the rematch challenge.", "error"); return; }
+            veil.remove(); exitMatch(state); UI.toast("Rematch challenge sent.", "success");
+          });
+        } }),
         UI.button("HOME", { onclick: function () { veil.remove(); exitMatch(state); } })
       ])
     ]);
@@ -175,13 +204,22 @@
   function openRemote(cfg) {
     cfg = cfg || {};
     var summary = remoteSummary(cfg.serverState);
-    if (!cfg.matchId || !summary || summary.id !== cfg.matchId) {
+    if (!cfg.matchId || !summary || summary.id !== cfg.matchId || !!cfg.ranked !== !!summary.ranked || (summary.mode !== "ranked" && summary.mode !== "casual")) {
       UI.toast("Could not verify the online match.", "error");
       return null;
     }
     var sides = remoteSide(summary);
     if (!sides.me || !sides.opponent) {
       UI.toast("You are not a participant in this match.", "error");
+      return null;
+    }
+    var starter = summary.starter_id;
+    var p1 = remotePlayer(summary, 1);
+    var p2 = remotePlayer(summary, 2);
+    var starterLimit = starter === (p1 && p1.user_id) ? (p1 && p1.attempt_limit) : (p2 && p2.attempt_limit);
+    var otherLimit = starter === (p1 && p1.user_id) ? (p2 && p2.attempt_limit) : (p1 && p1.attempt_limit);
+    if (summary.max_attempts !== 7 || starterLimit !== 4 || otherLimit !== 3) {
+      UI.toast("The server returned an invalid duel configuration.", "error");
       return null;
     }
     var state = {
@@ -199,6 +237,13 @@
       clockInt: null,
       heartbeatInt: null,
       connectionEl: null,
+      activeActionId: null,
+      refreshInFlight: false,
+      refreshQueued: false,
+      refreshRequestNo: 0,
+      timeoutRefreshPending: false,
+      reconcileInt: null,
+      disposed: false,
       _unload: null,
       _visibility: null
     };
@@ -250,31 +295,55 @@
     setupMobileLayout(state, scr, matchStage, myWrap, state.myBoard.node);
     updateRemoteState(state, summary);
     startRemoteClock(state);
-    state._unsubscribe = Net.subscribeMatch(state.matchId, function (event) {
-      if (event && event.event_type === "presence" && event.payload && event.payload.user_id !== (Supabase.userId && Supabase.userId())) {
-        state.connectionEl.textContent = event.payload.state === "grace" || event.payload.state === "offline" ? "OPPONENT DISCONNECTED · GRACE PERIOD" : "OPPONENT RECONNECTED";
-        state.connectionEl.classList.toggle("warning", event.payload.state === "grace" || event.payload.state === "offline");
-      } else if (event && event.event_type === "opponent_reconnected") {
-        state.connectionEl.textContent = "OPPONENT RECONNECTED";
-        state.connectionEl.classList.remove("warning");
-      }
-      refreshRemoteState(state);
-    }, function (status) {
-      if (!state.connectionEl) return;
-      state.connectionEl.textContent = status === "SUBSCRIBED" ? "CONNECTED · SERVER AUTHORITATIVE" : "RECONNECTING…";
-      state.connectionEl.classList.toggle("warning", status !== "SUBSCRIBED");
+    function subscribeAuthoritative() {
+      if (state.disposed) return;
+      if (state._unsubscribe) state._unsubscribe();
+      state._unsubscribe = Net.subscribeMatch(state.matchId, function (event) {
+        if (state.disposed) return;
+        if (event && event.event_type === "opponent_disconnected" && event.actor_id !== (Supabase.userId && Supabase.userId())) {
+          state.connectionEl.textContent = "OPPONENT DISCONNECTED · GRACE PERIOD";
+          state.connectionEl.classList.add("warning");
+        } else if (event && event.event_type === "opponent_reconnected" && event.actor_id !== (Supabase.userId && Supabase.userId())) {
+          state.connectionEl.textContent = "OPPONENT RECONNECTED";
+          state.connectionEl.classList.remove("warning");
+        }
+        refreshRemoteState(state);
+      }, function (status) {
+        if (state.disposed || !state.connectionEl) return;
+        state.connectionEl.textContent = status === "SUBSCRIBED" ? "CONNECTED · SERVER AUTHORITATIVE" : "RECONNECTING…";
+        state.connectionEl.classList.toggle("warning", status !== "SUBSCRIBED");
+        if (status === "SUBSCRIBED") refreshRemoteState(state);
+      });
+    }
+    subscribeAuthoritative();
+    state._reconnect = function () {
+      if (state.disposed || state.ended) return;
+      state.connectionEl.textContent = "RECONNECTING…";
+      Net.reconnectMatch(state.matchId, function (data, error) {
+        if (state.disposed) return;
+        if (error) { refreshRemoteState(state); return; }
+        subscribeAuthoritative();
+        refreshRemoteState(state);
+      });
+    };
+    state._removeReconnect = Net.on("match:reconnect", function (info) {
+      if (info && info.matchId === state.matchId) state._reconnect();
     });
-    state._visibility = function () { if (document.hidden) Net.disconnectMatch(state.matchId); else refreshRemoteState(state); };
+    state._visibility = function () { if (document.hidden) Net.disconnectMatch(state.matchId); else state._reconnect(); };
     document.addEventListener("visibilitychange", state._visibility);
     state._unload = function () { if (!state.ended) Net.disconnectMatch(state.matchId); };
     window.addEventListener("beforeunload", state._unload);
+    state.reconcileInt = setInterval(function () { if (!state.disposed && !state.ended) refreshRemoteState(state); }, 15000);
     state.cleanup = function () {
+      state.disposed = true;
       document.body.classList.remove("match-active");
       window.removeEventListener("keydown", keyHandler);
       if (state._visibility) document.removeEventListener("visibilitychange", state._visibility);
       if (state._unload) window.removeEventListener("beforeunload", state._unload);
+      if (state._removeReconnect) state._removeReconnect();
       if (state._unsubscribe) state._unsubscribe();
       if (state.clockInt) clearInterval(state.clockInt);
+      if (state.reconcileInt) clearInterval(state.reconcileInt);
       if (state._mobileLayoutCleanup) state._mobileLayoutCleanup();
       Net.setOnline();
     };
@@ -286,8 +355,12 @@
     var word = state.currentInput.toLowerCase();
     if (word.length !== state.match.length) { shakeRow(state); Audio.play("error"); UI.toast("Not enough letters", "error"); return; }
     state.busy = true;
-    Net.submitGuess(state.matchId, uuidForRemote(), state.server.current_round, state.server.current_row, word, function (data, error) {
+    var actionId = uuidForRemote();
+    state.activeActionId = actionId;
+    Net.submitGuess(state.matchId, actionId, state.server.current_round, state.server.current_row, word, function (data, error) {
+      if (state.disposed || state.activeActionId !== actionId) return;
       state.busy = false;
+      state.activeActionId = null;
       if (error) { UI.toast(remoteErrorText(error.code), "error"); refreshRemoteState(state); return; }
       if (data && data.ok === false) { UI.toast(remoteErrorText(data.error), "error"); refreshRemoteState(state); return; }
       state.currentInput = "";

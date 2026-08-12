@@ -41,7 +41,7 @@ create table if not exists public.matches (
   ranked boolean not null,
   status text not null default 'waiting' check (status in ('waiting','starting','active','completed','abandoned','cancelled')),
   length smallint not null check (length between 4 and 6),
-  max_attempts smallint not null default 7 check (max_attempts between 1 and 12),
+  max_attempts smallint not null default 7 check (max_attempts = 7),
   answer text not null check (answer = lower(answer) and char_length(answer) = length),
   starter_id uuid not null references auth.users(id) on delete restrict,
   current_player_id uuid references auth.users(id) on delete restrict,
@@ -77,10 +77,11 @@ create table if not exists public.match_players (
   player_no smallint not null check (player_no in (1,2)),
   elo_before integer not null check (elo_before >= 0),
   attempts integer not null default 0 check (attempts >= 0),
-  attempt_limit integer not null check (attempt_limit between 1 and 12),
+  attempt_limit integer not null check (attempt_limit in (3,4)),
   remaining_clock integer not null default 90 check (remaining_clock >= 0),
   connection_state text not null default 'connected' check (connection_state in ('connected','disconnected','grace','offline')),
   connection_id text,
+  connection_generation bigint not null default 0 check (connection_generation >= 0),
   last_heartbeat_at timestamptz not null default now(),
   disconnected_at timestamptz,
   reconnected_at timestamptz,
@@ -141,6 +142,7 @@ create table if not exists public.player_presence (
   state text not null check (state in ('online','offline','searching','in_match')),
   match_id uuid references public.matches(id) on delete set null,
   connection_id text,
+  connection_generation bigint not null default 0 check (connection_generation >= 0),
   last_heartbeat_at timestamptz not null default now(),
   disconnected_at timestamptz,
   updated_at timestamptz not null default now()
@@ -210,6 +212,7 @@ create index if not exists match_moves_match_order_idx on public.match_moves(mat
 create index if not exists match_events_match_sequence_idx on public.match_events(match_id, sequence_no);
 create index if not exists match_results_user_date_idx on public.match_results(user_id, created_at desc);
 create index if not exists player_presence_state_idx on public.player_presence(state, last_heartbeat_at);
+create index if not exists match_players_heartbeat_idx on public.match_players(match_id, connection_state, last_heartbeat_at);
 create index if not exists challenges_recipient_idx on public.match_challenges(to_id, status, expires_at);
 create index if not exists friends_user_idx on public.friends(user_id, friend_id);
 

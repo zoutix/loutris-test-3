@@ -62,6 +62,18 @@ test("duel alternates turns and rejects duplicate or out-of-turn submissions", (
   assert.equal(Game.rowOwner(duel, 6), Game.P1);
 });
 
+test("duel uses the authoritative 4/3 budget for either starter", () => {
+  const Game = loadGame();
+  const p1 = Game.createDuel({ length: 5, answer: "cigar", starter: Game.P1 });
+  const p2 = Game.createDuel({ length: 5, answer: "cigar", starter: Game.P2 });
+  assert.equal(p1.attemptLimits.p1, 4);
+  assert.equal(p1.attemptLimits.p2, 3);
+  assert.equal(p2.attemptLimits.p1, 3);
+  assert.equal(p2.attemptLimits.p2, 4);
+  assert.equal(p1.maxRows, 7);
+  assert.equal(p2.maxRows, 7);
+});
+
 test("duel clock ends only the active player turn", () => {
   const Game = loadGame();
   const duel = Game.createDuel({ length: 5, answer: "cigar", starter: Game.P1, clockPerPlayer: 1 });

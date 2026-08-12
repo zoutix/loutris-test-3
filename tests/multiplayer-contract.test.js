@@ -31,14 +31,31 @@ test("database contract owns state, timers, RLS, and idempotency", () => {
   assert.match(migrations, /status in \('waiting','starting','active','completed','abandoned','cancelled'\)/);
   assert.match(migrations, /turn_started_at timestamptz/);
   assert.match(migrations, /turn_deadline timestamptz/);
+  assert.match(migrations, /max_attempts smallint not null default 7/);
+  assert.match(migrations, /duel_attempt_limit/);
   assert.match(migrations, /unique \(match_id, action_id\)/);
   assert.match(migrations, /for update/);
+  assert.match(migrations, /for update skip locked/);
+  assert.match(migrations, /hashtextextended\(p_mode \|\| ':' \|\| p_length::text/);
   assert.match(migrations, /alter table public\.matches enable row level security/);
   assert.match(migrations, /revoke (?:all|insert, update, delete) on [^;]*public\.matches/);
+  assert.match(migrations, /revoke select on public\.player_presence from anon, authenticated/);
+  assert.match(migrations, /grant select \(match_id, user_id, player_no/);
   assert.match(migrations, /case when v_match\.status in \('completed','abandoned'\) then v_match\.answer else null end/);
   assert.match(migrations, /create or replace function public\.finalize_match/);
+  assert.match(migrations, /settlement_key is null/);
+  assert.match(migrations, /connection_generation bigint not null default 0/);
+  assert.match(migrations, /connection_generation = p_connection_generation/);
   assert.match(migrations, /connection_state = 'grace'/);
+  assert.match(migrations, /last_heartbeat_at < v_now - interval '45 seconds'/);
   assert.match(migrations, /public\.remove_friend/);
+});
+
+test("legacy SQL is isolated from the production path", () => {
+  const legacy = path.join(root, "supabase", "legacy");
+  assert.ok(fs.existsSync(path.join(legacy, "README.md")));
+  assert.equal(fs.readdirSync(path.join(root, "supabase")).filter((file) => file.endsWith(".sql") && file !== "schema.sql").length, 1, "only seed.sql remains outside migrations/schema");
+  assert.match(fs.readFileSync(path.join(legacy, "README.md"), "utf8"), /not part of the production deployment path/i);
 });
 
 test("canonical bootstrap contains the migration chain", () => {

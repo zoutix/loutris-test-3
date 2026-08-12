@@ -8,6 +8,12 @@ const migrationDir = path.join(root, "supabase", "migrations");
 const migrations = fs.readdirSync(migrationDir).filter((file) => /^\d+_.*\.sql$/.test(file)).sort();
 const schema = fs.readFileSync(path.join(root, "supabase", "schema.sql"), "utf8");
 const chain = migrations.map((file) => fs.readFileSync(path.join(migrationDir, file), "utf8")).join("\n");
+const generated = ["-- LOUTRIS canonical Supabase bootstrap.", "-- Generated from supabase/migrations in lexical order.", "-- Apply this file once to a clean project, or apply the migration files in order.", "", ...migrations.flatMap((file) => ["-- ===== " + file + " =====", "", fs.readFileSync(path.join(migrationDir, file), "utf8").trim(), ""])]
+  .join("\n").replace(/^commit;\n-- ===== /gm, "commit;\n\n-- ===== ").replace(/\n+$/, "\n");
+if (schema !== generated) {
+  console.error("supabase/schema.sql is out of sync with the canonical migration chain");
+  process.exit(1);
+}
 const required = [
   "profiles",
   "game_words",

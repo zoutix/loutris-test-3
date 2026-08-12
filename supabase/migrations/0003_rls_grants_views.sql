@@ -18,7 +18,8 @@ stable
 security definer
 set search_path = public
 as $$
-  select exists (select 1 from public.match_players where match_id = p_match_id and user_id = p_user_id);
+  select auth.uid() is not null and p_user_id = auth.uid()
+     and exists (select 1 from public.match_players where match_id = p_match_id and user_id = auth.uid());
 $$;
 
 revoke all on function public.is_match_participant(uuid,uuid) from public, anon, authenticated;
@@ -60,7 +61,10 @@ from public.player_presence
 where last_heartbeat_at > now() - interval '30 seconds';
 grant select on public.player_presence_public to authenticated;
 
-grant select on public.match_players, public.match_moves, public.match_events, public.match_results, public.player_presence, public.friend_requests, public.match_challenges, public.friends to authenticated;
+revoke select on public.match_players, public.player_presence from anon, authenticated;
+grant select (match_id, user_id, player_no, elo_before, attempts, attempt_limit, remaining_clock, connection_state, last_heartbeat_at, reconnected_at, active, created_at) on public.match_players to authenticated;
+grant select on public.match_moves, public.match_events, public.match_results, public.friend_requests, public.match_challenges, public.friends to authenticated;
+revoke select on public.player_presence from anon, authenticated;
 revoke insert, update, delete on public.matchmaking_queue, public.matches, public.match_players, public.match_moves, public.match_events, public.match_results, public.player_presence, public.friend_requests, public.match_challenges from anon, authenticated;
 
 -- Realtime only publishes rows already protected by RLS. Duplicate publication
@@ -68,8 +72,10 @@ revoke insert, update, delete on public.matchmaking_queue, public.matches, publi
 do $$
 begin
   begin execute 'alter publication supabase_realtime add table public.match_events'; exception when duplicate_object then null; when undefined_object then null; end;
-  begin execute 'alter publication supabase_realtime add table public.player_presence'; exception when duplicate_object then null; when undefined_object then null; end;
   begin execute 'alter publication supabase_realtime add table public.match_challenges'; exception when duplicate_object then null; when undefined_object then null; end;
+  if exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'player_presence') then
+    execute 'alter publication supabase_realtime drop table public.player_presence';
+  end if;
 end;
 $$;
 

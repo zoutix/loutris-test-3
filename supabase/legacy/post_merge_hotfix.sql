@@ -1,5 +1,6 @@
 -- Loutris post-merge hotfix
--- Apply AFTER supabase/schema.sql AND supabase/production_hardening_final.sql.
+-- OBSOLETE: historical SQL retained for reference only. Do not apply.
+-- It targets a superseded schema and is not part of the canonical deployment chain.
 -- This migration is intentionally small and idempotent.
 
 begin;

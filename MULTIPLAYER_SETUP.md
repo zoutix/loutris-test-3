@@ -51,14 +51,19 @@ node scripts/generate-word-seed.js
 
 Apply `supabase/seed.sql` after the schema. Ranked/Casual cannot start until the 4-, 5-, and 6-letter word pools exist.
 
-The migration includes a guarded optional `pg_cron` cleanup job. If the project does not permit `pg_cron`, `expire_due_matches()` is still called defensively by matchmaking, state reads, guess submission, and forfeits. Configure an external scheduled invocation if you want cleanup to run even when no player is active.
+The migration installs an idempotent `pg_cron` job named `loutris-expire-matches` when the extension is available. Enable **Database → Extensions → pg_cron** and verify a `* * * * *` job runs `select public.expire_due_matches()`. If migration-time creation was not permitted, run this once in the SQL Editor (only when the job does not already exist):
+
+```sql
+select cron.schedule('loutris-expire-matches', '* * * * *', 'select public.expire_due_matches()');
+```
+
+The gameplay RPCs also call `expire_due_matches()` defensively, but the scheduled job is required to finalize expired turns and disconnect grace periods when neither browser sends another request.
 
 ## 4. Configure Realtime
 
 The migration adds these tables to the `supabase_realtime` publication when available:
 
 - `match_events`
-- `player_presence`
 - `match_challenges`
 
 In **Database → Replication**, verify the tables are present. In **Project Settings → API**, verify the frontend origin is allowed for Realtime/WebSocket connections.
@@ -84,9 +89,10 @@ Test in this order:
 5. Submit valid guesses and refresh one browser. The board must recover from Supabase.
 6. Close one browser and confirm the opponent sees a disconnect/grace state.
 7. Reopen before grace expires and confirm the match resumes.
-8. Let a grace period or server turn deadline expire and confirm the server finalizes the result.
-9. Confirm Ranked Elo changes once, Casual Elo does not change, and both players receive immutable history rows.
-10. Add each account as a friend, accept the request, and send/accept a cross-device challenge.
+8. Let a grace period or server turn deadline expire and confirm the scheduled server worker finalizes the result without another browser request.
+9. Open a second tab/device for one account, reconnect it, and verify the newer connection remains authoritative while the stale tab cannot disconnect it.
+10. Confirm Ranked Elo changes once, Casual Elo does not change, and both players receive immutable history rows.
+11. Add each account as a friend, accept the request, and send/accept a cross-device challenge.
 
 ## 6. Deployment
 
@@ -118,7 +124,7 @@ After deployment:
 - **Realtime shows reconnecting**: check the browser network panel for WebSocket access, the Supabase project status, Realtime publication, and CSP `connect-src`.
 - **A refresh loses the board**: inspect `get_match_state()` permissions and the participant rows. The browser never restores authoritative state from localStorage.
 - **RLS errors**: do not grant direct writes to multiplayer tables. Apply the migrations in order and use the approved RPCs.
-- **Stale presence**: verify `player_presence.last_heartbeat_at`, call `expire_due_matches()`, and check the optional scheduler.
+- **Stale presence**: verify `player_presence.last_heartbeat_at`, call `expire_due_matches()`, and verify the required `loutris-expire-matches` pg_cron job.
 - **Database concurrency checks unavailable**: the repository's Node tests cannot prove PostgreSQL RLS, locking, or two-session behavior. Run the SQL and two-device checks against a disposable Supabase project before enabling public Ranked play.
 
 ## 7. Launch checks
@@ -136,7 +142,13 @@ supabase db reset
 supabase test db
 ```
 
-Report database checks as unavailable—not passed—when no disposable/local Supabase project is available.
+For the two-session REST/RPC adversarial harness, configure `LOUTRIS_RUN_INTEGRATION=1`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `LOUTRIS_TEST_EMAIL_A`, `LOUTRIS_TEST_PASSWORD_A`, `LOUTRIS_TEST_EMAIL_B`, and `LOUTRIS_TEST_PASSWORD_B`, then run:
+
+```powershell
+node --test tests/multiplayer-integration.test.js
+```
+
+Report database and integration checks as unavailable—not passed—when no disposable/local Supabase project and test accounts are available.
 
 ## 8. Security boundary
 

@@ -397,19 +397,25 @@
   function cancelMatchmaking(requestId, cb) {
     multiplayerRpc("cancel_matchmaking", { p_request_id: requestId || null }, cb);
   }
-  function queueStatus(cb) { multiplayerRpc("get_queue_status", {}, cb); }
+  function queueStatus(requestId, cb) {
+    if (typeof requestId === "function") { cb = requestId; requestId = null; }
+    multiplayerRpc("get_queue_status", { p_request_id: requestId || null }, cb);
+  }
   function getMatchState(matchId, cb) { multiplayerRpc("get_match_state", { p_match_id: matchId }, cb); }
   function submitGuess(matchId, actionId, expectedRound, expectedRow, word, cb) {
     multiplayerRpc("submit_guess", { p_match_id: matchId, p_action_id: actionId, p_expected_round: expectedRound, p_expected_row: expectedRow, p_guess: word }, cb);
   }
-  function heartbeatMatch(matchId, connectionId, cb) {
-    multiplayerRpc("heartbeat_match", { p_match_id: matchId, p_connection_id: connectionId }, cb);
+  function heartbeatMatch(matchId, connectionId, connectionGeneration, cb) {
+    if (typeof connectionGeneration === "function") { cb = connectionGeneration; connectionGeneration = null; }
+    multiplayerRpc("heartbeat_match", { p_match_id: matchId, p_connection_id: connectionId, p_connection_generation: connectionGeneration }, cb);
   }
-  function markMatchDisconnected(matchId, connectionId, cb) {
-    multiplayerRpc("mark_match_disconnected", { p_match_id: matchId, p_connection_id: connectionId }, cb);
+  function markMatchDisconnected(matchId, connectionId, connectionGeneration, cb) {
+    if (typeof connectionGeneration === "function") { cb = connectionGeneration; connectionGeneration = null; }
+    multiplayerRpc("mark_match_disconnected", { p_match_id: matchId, p_connection_id: connectionId, p_connection_generation: connectionGeneration }, cb);
   }
-  function setPresence(status, matchId, connectionId, cb) {
-    multiplayerRpc("set_presence", { p_state: status, p_match_id: matchId || null, p_connection_id: connectionId || null }, cb);
+  function setPresence(status, matchId, connectionId, connectionGeneration, cb) {
+    if (typeof connectionGeneration === "function") { cb = connectionGeneration; connectionGeneration = null; }
+    multiplayerRpc("set_presence", { p_state: status, p_match_id: matchId || null, p_connection_id: connectionId || null, p_connection_generation: connectionGeneration }, cb);
   }
   function forfeitOnlineMatch(matchId, actionId, cb) {
     multiplayerRpc("forfeit_match", { p_match_id: matchId, p_action_id: actionId }, cb);
@@ -462,7 +468,6 @@
     if (state !== "ready" || !sb || !matchId) { if (onStatus) onStatus("offline"); return function () {}; }
     var channel = sb.channel("loutris-match-" + matchId, { config: { broadcast: { self: false }, presence: { key: userId } } });
     channel.on("postgres_changes", { event: "INSERT", schema: "public", table: "match_events", filter: "match_id=eq." + matchId }, function (payload) { if (onEvent) onEvent(payload && payload.new); });
-    channel.on("postgres_changes", { event: "UPDATE", schema: "public", table: "player_presence", filter: "match_id=eq." + matchId }, function (payload) { if (onEvent) onEvent({ event_type: "presence", payload: payload && payload.new }); });
     channel.subscribe(function (status) { if (onStatus) onStatus(status); });
     return function () { try { sb.removeChannel(channel); } catch (e) {} };
   }
@@ -470,7 +475,7 @@
     if (state !== "ready" || !sb || !userId) { if (onStatus) onStatus("offline"); return function () {}; }
     var channel = sb.channel("loutris-challenges-" + userId);
     channel.on("postgres_changes", { event: "INSERT", schema: "public", table: "match_challenges", filter: "to_id=eq." + userId }, function (payload) { if (onEvent) onEvent(payload && payload.new); });
-    channel.on("postgres_changes", { event: "UPDATE", schema: "public", table: "match_challenges", filter: "from_id=eq." + userId }, function (payload) { if (onEvent) onEvent(payload && payload.new); });
+    channel.on("postgres_changes", { event: "UPDATE", schema: "public", table: "match_challenges", filter: "to_id=eq." + userId }, function (payload) { if (onEvent) onEvent(payload && payload.new); });
     channel.subscribe(function (status) { if (onStatus) onStatus(status); });
     return function () { try { sb.removeChannel(channel); } catch (e) {} };
   }

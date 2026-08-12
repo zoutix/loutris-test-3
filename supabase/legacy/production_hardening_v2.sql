@@ -1,6 +1,6 @@
 -- LOUTRIS production hardening v2
 -- Apply AFTER supabase/schema.sql.
--- Do NOT apply production_hardening.sql; this v2 supersedes that draft.
+-- OBSOLETE: do not apply. The canonical six-migration chain supersedes this draft.
 
 begin;
 
